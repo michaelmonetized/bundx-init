@@ -1,0 +1,15 @@
+{
+  "name": "basic-next",
+  "private": true,
+  "scripts": {
+    "dev": "node scripts/dev-localhost.mjs",
+    "build": "next build",
+    "dev:raw": "next dev",
+    "dev:info": "node scripts/dev-localhost-info.mjs"
+  },
+  "dependencies": {
+    "next": "16.2.1",
+    "react": "19.2.0",
+    "react-dom": "19.2.0"
+  }
+}

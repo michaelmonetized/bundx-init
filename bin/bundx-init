@@ -1,0 +1,379 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+  cat <<'EOF'
+bundx-init <next-project-dir>
+
+Sets up a Next.js repo to use a unique repo-scoped HTTPS hostname:
+  <repo-name>.localhost
+
+What it does:
+  - installs/configures Caddy if needed
+  - ensures ~/.local/etc/Caddyfile imports per-project dev snippets
+  - writes a Caddy snippet for the target repo
+  - adds repo-local dev scripts
+  - updates package.json dev scripts
+  - patches next.config when possible to allow localhost dev origins
+
+Examples:
+  bundx-init ~/Projects/my-app
+  bundx-init .
+EOF
+  exit 0
+fi
+
+TARGET_DIR="${1:-}"
+if [[ -z "$TARGET_DIR" ]]; then
+  echo "usage: bundx-init <next-project-dir>" >&2
+  exit 1
+fi
+
+TARGET_DIR="$(cd "$TARGET_DIR" && pwd)"
+if [[ ! -f "$TARGET_DIR/package.json" ]]; then
+  echo "No package.json found in $TARGET_DIR" >&2
+  exit 1
+fi
+
+if ! node -e "const p=require(process.argv[1]); process.exit(p.dependencies?.next || p.devDependencies?.next ? 0 : 1)" "$TARGET_DIR/package.json"; then
+  echo "No next dependency found in $TARGET_DIR/package.json" >&2
+  exit 1
+fi
+
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+
+run_as_root() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    "$@"
+  else
+    sudo "$@"
+  fi
+}
+
+install_caddy() {
+  if command -v caddy >/dev/null 2>&1; then
+    return
+  fi
+
+  echo "[bundx-init] Installing Caddy for $OS/$ARCH"
+
+  case "$OS" in
+    Darwin)
+      if command -v brew >/dev/null 2>&1; then
+        brew install caddy
+      else
+        echo "Homebrew is required to install Caddy automatically on macOS." >&2
+        echo "Install Homebrew, then rerun bundx-init." >&2
+        exit 1
+      fi
+      ;;
+    Linux)
+      if command -v apt-get >/dev/null 2>&1; then
+        run_as_root apt-get update
+        run_as_root apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl
+        run_as_root bash -c 'curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/gpg.key | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg'
+        run_as_root bash -c 'curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt > /etc/apt/sources.list.d/caddy-stable.list'
+        run_as_root apt-get update
+        run_as_root apt-get install -y caddy
+      elif command -v dnf >/dev/null 2>&1; then
+        run_as_root dnf install -y 'dnf-command(copr)'
+        run_as_root dnf copr enable -y @caddy/caddy
+        run_as_root dnf install -y caddy
+      elif command -v pacman >/dev/null 2>&1; then
+        run_as_root pacman -Sy --noconfirm caddy
+      else
+        echo "Unsupported Linux package manager. Install Caddy manually, then rerun bundx-init." >&2
+        exit 1
+      fi
+      ;;
+    *)
+      echo "Unsupported OS: $OS" >&2
+      exit 1
+      ;;
+  esac
+}
+
+ensure_caddyfile() {
+  local caddyfile="$HOME/.local/etc/Caddyfile"
+  local dev_sites_dir="$HOME/.local/etc/caddy/dev-sites"
+  local import_line="import ${HOME}/.local/etc/caddy/dev-sites/*.caddy"
+  local marker="# Project dev sites"
+
+  mkdir -p "$HOME/.local/etc" "$dev_sites_dir"
+
+  if [[ ! -f "$caddyfile" ]]; then
+    cat > "$caddyfile" <<EOF
+$marker
+$import_line
+EOF
+  else
+    local tmp
+    tmp="$(mktemp)"
+
+    awk -v marker="$marker" -v import_line="$import_line" '
+      $0 == marker { next }
+      $0 == import_line { next }
+      { print }
+    ' "$caddyfile" > "$tmp"
+
+    mv "$tmp" "$caddyfile"
+
+    {
+      printf '%s' "$(cat "$caddyfile")"
+      if [[ -s "$caddyfile" ]]; then
+        printf '\n\n'
+      fi
+      printf '%s\n%s\n' "$marker" "$import_line"
+    } > "$tmp"
+
+    mv "$tmp" "$caddyfile"
+  fi
+
+  caddy validate --config "$caddyfile" >/dev/null
+
+  if pgrep -x caddy >/dev/null 2>&1; then
+    caddy reload --config "$caddyfile" >/dev/null
+  else
+    caddy start --config "$caddyfile" >/dev/null
+  fi
+}
+
+write_project_files() {
+  local project_dir="$1"
+  local slug="$2"
+  local host="$3"
+  local port="$4"
+
+  mkdir -p "$project_dir/scripts"
+
+  cat > "$project_dir/scripts/dev-localhost.mjs" <<'EOF'
+#!/usr/bin/env node
+
+import { spawnSync, spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+function repoSlugFromCwd(cwd) {
+  return path
+    .basename(cwd)
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+}
+
+function portForSlug(slug) {
+  let hash = 0;
+  for (const ch of slug) {
+    hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+  }
+  return 3300 + (hash % 5000);
+}
+
+function ensureCaddyImport(caddyfilePath) {
+  const home = os.homedir();
+  const importLine = `import ${home}/.local/etc/caddy/dev-sites/*.caddy`;
+  const marker = "# Project dev sites";
+  const existing = existsSync(caddyfilePath) ? readFileSync(caddyfilePath, "utf8") : "";
+
+  if (existing.includes(importLine)) {
+    return;
+  }
+
+  const suffix = existing.trimEnd().length > 0 ? "\n\n" : "";
+  writeFileSync(
+    caddyfilePath,
+    `${existing.trimEnd()}${suffix}${marker}\n${importLine}\n`,
+    "utf8"
+  );
+}
+
+function writeProjectSnippet(snippetPath, host, port) {
+  const content = `${host} {\n\treverse_proxy 127.0.0.1:${port}\n}\n`;
+  writeFileSync(snippetPath, content, "utf8");
+}
+
+function runChecked(command, args) {
+  const result = spawnSync(command, args, {
+    stdio: "inherit",
+  });
+
+  if (result.status !== 0) {
+    process.exit(result.status ?? 1);
+  }
+}
+
+const cwd = process.cwd();
+const slug = repoSlugFromCwd(cwd);
+const host = `${slug}.localhost`;
+const port = portForSlug(slug);
+
+const caddyfilePath = path.join(os.homedir(), ".local", "etc", "Caddyfile");
+const snippetsDir = path.join(os.homedir(), ".local", "etc", "caddy", "dev-sites");
+const snippetPath = path.join(snippetsDir, `${slug}.caddy`);
+
+mkdirSync(snippetsDir, { recursive: true });
+ensureCaddyImport(caddyfilePath);
+writeProjectSnippet(snippetPath, host, port);
+
+runChecked("caddy", ["reload", "--config", caddyfilePath]);
+
+const url = `https://${host}`;
+console.log(`[bundx-init] ${url} -> ${host}:${port}`);
+
+const child = spawn(
+  path.join(cwd, "node_modules", ".bin", "next"),
+  ["dev", "--hostname", host, "--port", String(port)],
+  {
+    stdio: "inherit",
+    env: {
+      ...process.env,
+      DEV_HOST: host,
+      DEV_URL: url,
+      PORT: String(port),
+    },
+  }
+);
+
+child.on("exit", (code, signal) => {
+  if (signal) {
+    process.kill(process.pid, signal);
+  } else {
+    process.exit(code ?? 0);
+  }
+});
+EOF
+
+  cat > "$project_dir/scripts/dev-localhost-info.mjs" <<'EOF'
+#!/usr/bin/env node
+
+import path from "node:path";
+
+const slug = path
+  .basename(process.cwd())
+  .toLowerCase()
+  .replace(/[^a-z0-9-]/g, "-")
+  .replace(/-+/g, "-")
+  .replace(/^-|-$/g, "");
+
+let hash = 0;
+for (const ch of slug) {
+  hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+}
+
+const port = 3300 + (hash % 5000);
+const host = `${slug}.localhost`;
+
+console.log(JSON.stringify({ slug, host, port, url: `https://${host}` }, null, 2));
+EOF
+
+  chmod +x "$project_dir/scripts/dev-localhost.mjs" "$project_dir/scripts/dev-localhost-info.mjs"
+
+  cat > "$HOME/.local/etc/caddy/dev-sites/${slug}.caddy" <<EOF
+${host} {
+	reverse_proxy 127.0.0.1:${port}
+}
+EOF
+}
+
+patch_package_json() {
+  local project_dir="$1"
+
+  node - "$project_dir/package.json" <<'EOF'
+const fs = require("node:fs");
+const pkgPath = process.argv[2];
+const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+pkg.scripts ||= {};
+
+if (pkg.scripts.dev && !pkg.scripts["dev:raw"]) {
+  pkg.scripts["dev:raw"] = pkg.scripts.dev;
+}
+
+pkg.scripts.dev = "node scripts/dev-localhost.mjs";
+pkg.scripts["dev:info"] = "node scripts/dev-localhost-info.mjs";
+
+fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
+EOF
+}
+
+patch_next_config() {
+  local project_dir="$1"
+  local host="$2"
+
+  node - "$project_dir" "$host" <<'EOF'
+const fs = require("node:fs");
+const path = require("node:path");
+
+const projectDir = process.argv[2];
+const host = process.argv[3];
+const candidates = [
+  "next.config.ts",
+  "next.config.mjs",
+  "next.config.js",
+  "next.config.cjs",
+];
+
+const configPath = candidates
+  .map((name) => path.join(projectDir, name))
+  .find((name) => fs.existsSync(name));
+
+const allowedLine = `allowedDevOrigins: ["${host}", "*.localhost"],`;
+
+if (!configPath) {
+  const content = `/** @type {import("next").NextConfig} */\nconst nextConfig = {\n  ${allowedLine}\n};\n\nexport default nextConfig;\n`;
+  fs.writeFileSync(path.join(projectDir, "next.config.mjs"), content);
+  process.exit(0);
+}
+
+let text = fs.readFileSync(configPath, "utf8");
+if (text.includes("allowedDevOrigins")) {
+  if (!text.includes(host) || !text.includes("*.localhost")) {
+    console.warn(`[bundx-init] ${path.basename(configPath)} already has allowedDevOrigins. Add ${host} manually if needed.`);
+  }
+  process.exit(0);
+}
+
+const patterns = [
+  /(const\s+nextConfig(?:\s*:\s*NextConfig)?\s*=\s*\{)/,
+  /(module\.exports\s*=\s*\{)/,
+  /(export\s+default\s*\{)/,
+];
+
+for (const pattern of patterns) {
+  if (pattern.test(text)) {
+    text = text.replace(pattern, `$1\n  ${allowedLine}`);
+    fs.writeFileSync(configPath, text);
+    process.exit(0);
+  }
+}
+
+console.warn(`[bundx-init] Could not patch ${path.basename(configPath)} automatically. Add this manually: ${allowedLine}`);
+EOF
+}
+
+install_caddy
+ensure_caddyfile
+
+SLUG="$(basename "$TARGET_DIR" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//; s/-+/-/g')"
+HOST="${SLUG}.localhost"
+
+PORT="$(node -e 'const slug=process.argv[1]; let h=0; for (const ch of slug) h=(h*31+ch.charCodeAt(0))>>>0; process.stdout.write(String(3300 + (h % 5000)));' "$SLUG")"
+
+write_project_files "$TARGET_DIR" "$SLUG" "$HOST" "$PORT"
+patch_package_json "$TARGET_DIR"
+patch_next_config "$TARGET_DIR" "$HOST"
+
+caddy reload --config "$HOME/.local/etc/Caddyfile" >/dev/null
+
+cat <<EOF
+[bundx-init] Configured $TARGET_DIR
+[bundx-init] Host: https://$HOST
+[bundx-init] Next dev port: $PORT
+
+Next steps:
+  cd "$TARGET_DIR"
+  bun install
+  bun run dev
+EOF
