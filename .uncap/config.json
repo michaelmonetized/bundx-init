@@ -1,0 +1,19 @@
+{
+  "repoId": "r171p8j4ec4876epbr518h86e587nzqr",
+  "owner": "uncap_user",
+  "name": "bundx-init",
+  "originType": "native",
+  "legacy": {
+    "hasGitHub": false,
+    "hasGit": true
+  },
+  "defaults": {
+    "file": "public",
+    "fragment": "public",
+    "issue": "public",
+    "pullRequest": "public",
+    "branch": "public",
+    "comment": "public"
+  },
+  "headSha": ""
+}
