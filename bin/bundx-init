@@ -23,19 +23,53 @@ EOF
   exit 0
 fi
 
+declare -a CLEANUP_FILES=()
+cleanup() {
+  local rc=$?
+  set +e
+  if (( ${#CLEANUP_FILES[@]} > 0 )); then
+    rm -f -- "${CLEANUP_FILES[@]}"
+  fi
+  return "$rc"
+}
+trap cleanup EXIT
+
+if [[ "${1:-}" == "--" ]]; then
+  shift
+fi
+
 TARGET_DIR="${1:-}"
 if [[ -z "$TARGET_DIR" ]]; then
   echo "usage: bundx-init <next-project-dir>" >&2
   exit 1
 fi
 
-TARGET_DIR="$(cd "$TARGET_DIR" && pwd)"
+if [[ ! -d "$TARGET_DIR" ]]; then
+  echo "Target directory does not exist: $TARGET_DIR" >&2
+  exit 1
+fi
+
+TARGET_DIR="$(cd -- "$TARGET_DIR" && pwd -P)"
 if [[ ! -f "$TARGET_DIR/package.json" ]]; then
   echo "No package.json found in $TARGET_DIR" >&2
   exit 1
 fi
 
-if ! node -e "const p=require(process.argv[1]); process.exit(p.dependencies?.next || p.devDependencies?.next ? 0 : 1)" "$TARGET_DIR/package.json"; then
+if [[ -z "${HOME:-}" || "$HOME" =~ [[:cntrl:]\"\\] ]]; then
+  echo "HOME must be set and must not contain quotes, backslashes, or control characters" >&2
+  exit 1
+fi
+
+if ! node -e '
+const fs = require("node:fs");
+try {
+  const pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  process.exit(pkg && ((pkg.dependencies && pkg.dependencies.next) || (pkg.devDependencies && pkg.devDependencies.next)) ? 0 : 1);
+} catch (err) {
+  console.error(`[bundx-init] Invalid JSON in ${process.argv[1]}: ${err.message}`);
+  process.exit(1);
+}
+' "$TARGET_DIR/package.json"; then
   echo "No next dependency found in $TARGET_DIR/package.json" >&2
   exit 1
 fi
@@ -72,8 +106,8 @@ install_caddy() {
       if command -v apt-get >/dev/null 2>&1; then
         run_as_root apt-get update
         run_as_root apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl
-        run_as_root bash -c 'curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/gpg.key | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg'
-        run_as_root bash -c 'curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt > /etc/apt/sources.list.d/caddy-stable.list'
+        run_as_root bash -c 'set -euo pipefail; curl -fsSL --proto "=https" --proto-redir "=https" --tlsv1.2 https://dl.cloudsmith.io/public/caddy/stable/gpg.key | gpg --yes --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg'
+        run_as_root bash -c 'set -euo pipefail; curl -fsSL --proto "=https" --proto-redir "=https" --tlsv1.2 https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt > /etc/apt/sources.list.d/caddy-stable.list'
         run_as_root apt-get update
         run_as_root apt-get install -y caddy
       elif command -v dnf >/dev/null 2>&1; then
@@ -81,7 +115,7 @@ install_caddy() {
         run_as_root dnf copr enable -y @caddy/caddy
         run_as_root dnf install -y caddy
       elif command -v pacman >/dev/null 2>&1; then
-        run_as_root pacman -Sy --noconfirm caddy
+        run_as_root pacman -S --needed --noconfirm caddy
       else
         echo "Unsupported Linux package manager. Install Caddy manually, then rerun bundx-init." >&2
         exit 1
@@ -94,41 +128,59 @@ install_caddy() {
   esac
 }
 
-ensure_caddyfile() {
-  local caddyfile="$HOME/.local/etc/Caddyfile"
-  local dev_sites_dir="$HOME/.local/etc/caddy/dev-sites"
-  local import_line="import ${HOME}/.local/etc/caddy/dev-sites/*.caddy"
-  local marker="# Project dev sites"
-
-  mkdir -p "$HOME/.local/etc" "$dev_sites_dir"
-
-  if [[ ! -f "$caddyfile" ]]; then
-    cat > "$caddyfile" <<EOF
-$marker
-$import_line
-EOF
+format_caddy_import_line() {
+  local glob_path="${HOME}/.local/etc/caddy/dev-sites/*.caddy"
+  if [[ "$HOME" =~ [[:space:]] ]]; then
+    printf 'import "%s"' "$glob_path"
   else
-    local tmp
-    tmp="$(mktemp)"
-
-    awk -v marker="$marker" -v import_line="$import_line" '
-      $0 == marker { next }
-      $0 == import_line { next }
-      { print }
-    ' "$caddyfile" > "$tmp"
-
-    mv "$tmp" "$caddyfile"
-
-    {
-      printf '%s' "$(cat "$caddyfile")"
-      if [[ -s "$caddyfile" ]]; then
-        printf '\n\n'
-      fi
-      printf '%s\n%s\n' "$marker" "$import_line"
-    } > "$tmp"
-
-    mv "$tmp" "$caddyfile"
+    printf 'import %s' "$glob_path"
   fi
+}
+
+ensure_caddyfile() {
+  local caddy_dir="$HOME/.local/etc"
+  local caddyfile="$caddy_dir/Caddyfile"
+  local dev_sites_dir="$caddy_dir/caddy/dev-sites"
+  local import_unquoted="import ${HOME}/.local/etc/caddy/dev-sites/*.caddy"
+  local import_quoted="import \"${HOME}/.local/etc/caddy/dev-sites/*.caddy\""
+  local import_line
+  import_line="$(format_caddy_import_line)"
+  local marker="# Project dev sites"
+  local tmp
+
+  mkdir -p -- "$caddy_dir" "$dev_sites_dir"
+
+  tmp="$(mktemp -- "$caddy_dir/.Caddyfile.XXXXXX")"
+  CLEANUP_FILES+=("$tmp")
+
+  if [[ -f "$caddyfile" ]]; then
+    MARKER="$marker" IMPORT_U="$import_unquoted" IMPORT_Q="$import_quoted" \
+      awk '
+        BEGIN {
+          marker = ENVIRON["MARKER"]
+          imp_u = ENVIRON["IMPORT_U"]
+          imp_q = ENVIRON["IMPORT_Q"]
+          n = 0
+        }
+        $0 == marker || $0 == imp_u || $0 == imp_q { next }
+        { lines[++n] = $0 }
+        END {
+          while (n > 0 && lines[n] ~ /^[[:space:]]*$/) {
+            n--
+          }
+          for (i = 1; i <= n; i++) {
+            print lines[i]
+          }
+        }
+      ' "$caddyfile" > "$tmp"
+
+    if [[ -s "$tmp" ]]; then
+      printf '\n' >> "$tmp"
+    fi
+  fi
+
+  printf '%s\n%s\n' "$marker" "$import_line" >> "$tmp"
+  mv -f -- "$tmp" "$caddyfile"
 
   caddy validate --config "$caddyfile" >/dev/null
 
@@ -144,24 +196,34 @@ write_project_files() {
   local slug="$2"
   local host="$3"
   local port="$4"
+  local scripts_dir="$project_dir/scripts"
+  local dev_sites_dir="$HOME/.local/etc/caddy/dev-sites"
+  local tmp_dev tmp_info tmp_snippet
 
-  mkdir -p "$project_dir/scripts"
+  mkdir -p -- "$scripts_dir" "$dev_sites_dir"
 
-  cat > "$project_dir/scripts/dev-localhost.mjs" <<'EOF'
+  tmp_dev="$(mktemp -- "$scripts_dir/.dev-localhost.mjs.XXXXXX")"
+  CLEANUP_FILES+=("$tmp_dev")
+  cat > "$tmp_dev" <<'EOF'
 #!/usr/bin/env node
 
 import { spawnSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 function repoSlugFromCwd(cwd) {
-  return path
+  const slug = path
     .basename(cwd)
     .toLowerCase()
-    .replace(/[^a-z0-9-]/g, "-")
+    .replace(/[^a-z0-9-]+/g, "-")
     .replace(/-+/g, "-")
     .replace(/^-|-$/g, "");
+
+  if (!slug || slug.length > 63 || !/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(slug)) {
+    throw new Error(`Invalid repository slug derived from directory name: ${path.basename(cwd)}`);
+  }
+  return slug;
 }
 
 function portForSlug(slug) {
@@ -172,27 +234,56 @@ function portForSlug(slug) {
   return 3300 + (hash % 5000);
 }
 
-function ensureCaddyImport(caddyfilePath) {
-  const home = os.homedir();
-  const importLine = `import ${home}/.local/etc/caddy/dev-sites/*.caddy`;
-  const marker = "# Project dev sites";
-  const existing = existsSync(caddyfilePath) ? readFileSync(caddyfilePath, "utf8") : "";
+function atomicWriteFile(filePath, content) {
+  const dir = path.dirname(filePath);
+  const tmpPath = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${Date.now()}.tmp`);
+  try {
+    writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600 });
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
 
-  if (existing.includes(importLine)) {
+function validateHomeDir(home) {
+  if (!home || /[\r\n"\\\x00-\x1f\x7f]/.test(home)) {
+    throw new Error("HOME directory contains unsupported characters for Caddyfile import");
+  }
+  return home;
+}
+
+function ensureCaddyImport(caddyfilePath, home) {
+  const globPath = `${home}/.local/etc/caddy/dev-sites/*.caddy`;
+  const importUnquoted = `import ${globPath}`;
+  const importQuoted = `import "${globPath}"`;
+  const importLine = /\s/.test(home) ? importQuoted : importUnquoted;
+  const marker = "# Project dev sites";
+
+  const existing = existsSync(caddyfilePath) ? readFileSync(caddyfilePath, "utf8") : "";
+  const rawLines = existing === "" ? [] : existing.replace(/\r\n/g, "\n").split("\n");
+  if (rawLines.some((line) => line === importLine)) {
     return;
   }
 
-  const suffix = existing.trimEnd().length > 0 ? "\n\n" : "";
-  writeFileSync(
-    caddyfilePath,
-    `${existing.trimEnd()}${suffix}${marker}\n${importLine}\n`,
-    "utf8"
+  const kept = rawLines.filter(
+    (line) => line !== marker && line !== importUnquoted && line !== importQuoted
   );
+  while (kept.length > 0 && kept[kept.length - 1].trim() === "") {
+    kept.pop();
+  }
+
+  const prefix = kept.length > 0 ? `${kept.join("\n")}\n\n` : "";
+  atomicWriteFile(caddyfilePath, `${prefix}${marker}\n${importLine}\n`);
 }
 
 function writeProjectSnippet(snippetPath, host, port) {
   const content = `${host} {\n\treverse_proxy 127.0.0.1:${port}\n}\n`;
-  writeFileSync(snippetPath, content, "utf8");
+  atomicWriteFile(snippetPath, content);
 }
 
 function runChecked(command, args) {
@@ -200,6 +291,10 @@ function runChecked(command, args) {
     stdio: "inherit",
   });
 
+  if (result.error) {
+    console.error(`[bundx-init] Failed to run ${command}: ${result.error.message}`);
+    process.exit(1);
+  }
   if (result.status !== 0) {
     process.exit(result.status ?? 1);
   }
@@ -210,12 +305,13 @@ const slug = repoSlugFromCwd(cwd);
 const host = `${slug}.localhost`;
 const port = portForSlug(slug);
 
-const caddyfilePath = path.join(os.homedir(), ".local", "etc", "Caddyfile");
-const snippetsDir = path.join(os.homedir(), ".local", "etc", "caddy", "dev-sites");
+const home = validateHomeDir(os.homedir());
+const caddyfilePath = path.join(home, ".local", "etc", "Caddyfile");
+const snippetsDir = path.join(home, ".local", "etc", "caddy", "dev-sites");
 const snippetPath = path.join(snippetsDir, `${slug}.caddy`);
 
 mkdirSync(snippetsDir, { recursive: true });
-ensureCaddyImport(caddyfilePath);
+ensureCaddyImport(caddyfilePath, home);
 writeProjectSnippet(snippetPath, host, port);
 
 runChecked("caddy", ["reload", "--config", caddyfilePath]);
@@ -223,8 +319,9 @@ runChecked("caddy", ["reload", "--config", caddyfilePath]);
 const url = `https://${host}`;
 console.log(`[bundx-init] ${url} -> ${host}:${port}`);
 
+const nextBin = path.join(cwd, "node_modules", ".bin", "next");
 const child = spawn(
-  path.join(cwd, "node_modules", ".bin", "next"),
+  nextBin,
   ["dev", "--hostname", host, "--port", String(port)],
   {
     stdio: "inherit",
@@ -237,6 +334,11 @@ const child = spawn(
   }
 );
 
+child.on("error", (err) => {
+  console.error(`[bundx-init] Failed to start Next.js (${nextBin}): ${err.message}`);
+  process.exit(1);
+});
+
 child.on("exit", (code, signal) => {
   if (signal) {
     process.kill(process.pid, signal);
@@ -245,8 +347,12 @@ child.on("exit", (code, signal) => {
   }
 });
 EOF
+  chmod 0755 -- "$tmp_dev"
+  mv -f -- "$tmp_dev" "$scripts_dir/dev-localhost.mjs"
 
-  cat > "$project_dir/scripts/dev-localhost-info.mjs" <<'EOF'
+  tmp_info="$(mktemp -- "$scripts_dir/.dev-localhost-info.mjs.XXXXXX")"
+  CLEANUP_FILES+=("$tmp_info")
+  cat > "$tmp_info" <<'EOF'
 #!/usr/bin/env node
 
 import path from "node:path";
@@ -254,9 +360,14 @@ import path from "node:path";
 const slug = path
   .basename(process.cwd())
   .toLowerCase()
-  .replace(/[^a-z0-9-]/g, "-")
+  .replace(/[^a-z0-9-]+/g, "-")
   .replace(/-+/g, "-")
   .replace(/^-|-$/g, "");
+
+if (!slug || slug.length > 63 || !/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(slug)) {
+  console.error(`[bundx-init] Invalid repository slug derived from directory name: ${path.basename(process.cwd())}`);
+  process.exit(1);
+}
 
 let hash = 0;
 for (const ch of slug) {
@@ -268,14 +379,17 @@ const host = `${slug}.localhost`;
 
 console.log(JSON.stringify({ slug, host, port, url: `https://${host}` }, null, 2));
 EOF
+  chmod 0755 -- "$tmp_info"
+  mv -f -- "$tmp_info" "$scripts_dir/dev-localhost-info.mjs"
 
-  chmod +x "$project_dir/scripts/dev-localhost.mjs" "$project_dir/scripts/dev-localhost-info.mjs"
-
-  cat > "$HOME/.local/etc/caddy/dev-sites/${slug}.caddy" <<EOF
+  tmp_snippet="$(mktemp -- "$dev_sites_dir/.${slug}.caddy.XXXXXX")"
+  CLEANUP_FILES+=("$tmp_snippet")
+  cat > "$tmp_snippet" <<EOF
 ${host} {
 	reverse_proxy 127.0.0.1:${port}
 }
 EOF
+  mv -f -- "$tmp_snippet" "$dev_sites_dir/${slug}.caddy"
 }
 
 patch_package_json() {
@@ -283,18 +397,28 @@ patch_package_json() {
 
   node - "$project_dir/package.json" <<'EOF'
 const fs = require("node:fs");
+const path = require("node:path");
+
 const pkgPath = process.argv[2];
 const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
 pkg.scripts ||= {};
 
-if (pkg.scripts.dev && !pkg.scripts["dev:raw"]) {
+const managedDev = "node scripts/dev-localhost.mjs";
+if (pkg.scripts.dev && !pkg.scripts["dev:raw"] && pkg.scripts.dev !== managedDev) {
   pkg.scripts["dev:raw"] = pkg.scripts.dev;
 }
 
-pkg.scripts.dev = "node scripts/dev-localhost.mjs";
+pkg.scripts.dev = managedDev;
 pkg.scripts["dev:info"] = "node scripts/dev-localhost-info.mjs";
 
-fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
+const tmpPath = path.join(path.dirname(pkgPath), `.package.json.${process.pid}.${Date.now()}.tmp`);
+try {
+  fs.writeFileSync(tmpPath, JSON.stringify(pkg, null, 2) + "\n", "utf8");
+  fs.renameSync(tmpPath, pkgPath);
+} catch (err) {
+  try { fs.unlinkSync(tmpPath); } catch {}
+  throw err;
+}
 EOF
 }
 
@@ -315,15 +439,26 @@ const candidates = [
   "next.config.cjs",
 ];
 
+function atomicWrite(filePath, content) {
+  const tmpPath = path.join(path.dirname(filePath), `.${path.basename(filePath)}.${process.pid}.${Date.now()}.tmp`);
+  try {
+    fs.writeFileSync(tmpPath, content, "utf8");
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try { fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+}
+
 const configPath = candidates
   .map((name) => path.join(projectDir, name))
   .find((name) => fs.existsSync(name));
 
-const allowedLine = `allowedDevOrigins: ["${host}", "*.localhost"],`;
+const allowedLine = `allowedDevOrigins: [${JSON.stringify(host)}, "*.localhost"],`;
 
 if (!configPath) {
   const content = `/** @type {import("next").NextConfig} */\nconst nextConfig = {\n  ${allowedLine}\n};\n\nexport default nextConfig;\n`;
-  fs.writeFileSync(path.join(projectDir, "next.config.mjs"), content);
+  atomicWrite(path.join(projectDir, "next.config.mjs"), content);
   process.exit(0);
 }
 
@@ -343,8 +478,8 @@ const patterns = [
 
 for (const pattern of patterns) {
   if (pattern.test(text)) {
-    text = text.replace(pattern, `$1\n  ${allowedLine}`);
-    fs.writeFileSync(configPath, text);
+    text = text.replace(pattern, (match) => `${match}\n  ${allowedLine}`);
+    atomicWrite(configPath, text);
     process.exit(0);
   }
 }
@@ -353,18 +488,23 @@ console.warn(`[bundx-init] Could not patch ${path.basename(configPath)} automati
 EOF
 }
 
+SLUG="$(LC_ALL=C basename -- "$TARGET_DIR" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//; s/-+/-/g')"
+if [[ -z "$SLUG" || ${#SLUG} -gt 63 || ! "$SLUG" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
+  echo "Invalid repository slug derived from target directory: $(basename -- "$TARGET_DIR")" >&2
+  exit 1
+fi
+
+HOST="${SLUG}.localhost"
+PORT="$(node -e 'const slug=process.argv[1]; let h=0; for (const ch of slug) h=(h*31+ch.charCodeAt(0))>>>0; process.stdout.write(String(3300 + (h % 5000)));' "$SLUG")"
+
 install_caddy
 ensure_caddyfile
-
-SLUG="$(basename "$TARGET_DIR" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//; s/-+/-/g')"
-HOST="${SLUG}.localhost"
-
-PORT="$(node -e 'const slug=process.argv[1]; let h=0; for (const ch of slug) h=(h*31+ch.charCodeAt(0))>>>0; process.stdout.write(String(3300 + (h % 5000)));' "$SLUG")"
 
 write_project_files "$TARGET_DIR" "$SLUG" "$HOST" "$PORT"
 patch_package_json "$TARGET_DIR"
 patch_next_config "$TARGET_DIR" "$HOST"
 
+caddy validate --config "$HOME/.local/etc/Caddyfile" >/dev/null
 caddy reload --config "$HOME/.local/etc/Caddyfile" >/dev/null
 
 cat <<EOF

@@ -5,9 +5,14 @@ import path from "node:path";
 const slug = path
   .basename(process.cwd())
   .toLowerCase()
-  .replace(/[^a-z0-9-]/g, "-")
+  .replace(/[^a-z0-9-]+/g, "-")
   .replace(/-+/g, "-")
   .replace(/^-|-$/g, "");
+
+if (!slug || slug.length > 63 || !/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(slug)) {
+  console.error(`[bundx-init] Invalid repository slug derived from directory name: ${path.basename(process.cwd())}`);
+  process.exit(1);
+}
 
 let hash = 0;
 for (const ch of slug) {

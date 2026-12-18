@@ -1,2 +1,7 @@
+node_modules
+.next
 .DS_Store
-test-fixtures/tmp
+.env
+*.swp
+*.swo
+__pycache__/
